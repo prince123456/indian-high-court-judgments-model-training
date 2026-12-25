@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.env
+venv/
+.venv/
+# data and training output (kept on Google Drive, not in git)
+text/
+dataset/
+runs/
+*.parquet
+*.jsonl
+*.tar
+*.safetensors
