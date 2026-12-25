@@ -7,7 +7,8 @@ Stage 4 - Evaluate on the held-out test split (cases never seen in training).
 Run it once with --adapter none (the base model) and once with your adapter to see the gain.
   python evaluate.py --data-dir DATA --adapter OUT/sft/final --out OUT/eval_sft.json
 """
-import argparse, json, re
+import argparse, json, os, re
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 from collections import Counter, defaultdict
 
 import torch
@@ -59,7 +60,7 @@ def main():
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--split", default="test")
     ap.add_argument("--n-per-task", type=int, default=300)
-    ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--batch-size", type=int, default=0, help="0 = auto from GPU memory (2 on T4)")
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
 
@@ -87,16 +88,35 @@ def main():
             by_task[r["task"]].append(r)
 
     report, samples = {"adapter": a.adapter, "model": a.model}, []
+    if not a.batch_size:
+        vram = torch.cuda.get_device_properties(0).total_memory / 2**30 if torch.cuda.is_available() else 0
+        a.batch_size = 2 if vram < 20 else 4 if vram < 30 else 8
+    print("eval batch size:", a.batch_size)
+
+    def generate(batch, task):
+        texts = [tok.apply_chat_template(e["prompt"], tokenize=False, add_generation_prompt=True) for e in batch]
+        enc = tok(texts, return_tensors="pt", padding=True, add_special_tokens=False).to(model.device)
+        with torch.inference_mode():
+            out = model.generate(**enc, max_new_tokens=256 if task == "extract" else 12,
+                                 do_sample=False, pad_token_id=tok.pad_token_id)
+        return tok.batch_decode(out[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
+
     for task, exs in by_task.items():
-        preds = []
-        for i in range(0, len(exs), a.batch_size):
-            batch = exs[i:i + a.batch_size]
-            texts = [tok.apply_chat_template(e["prompt"], tokenize=False, add_generation_prompt=True) for e in batch]
-            enc = tok(texts, return_tensors="pt", padding=True, add_special_tokens=False).to(model.device)
-            with torch.no_grad():
-                out = model.generate(**enc, max_new_tokens=256 if task == "extract" else 12,
-                                     do_sample=False, pad_token_id=tok.pad_token_id)
-            preds += tok.batch_decode(out[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
+        # longest first: similar lengths share a batch (less padding) and any OOM happens at once
+        exs.sort(key=lambda e: -len(e["prompt"][-1]["content"]))
+        preds, i, bs = [], 0, a.batch_size
+        while i < len(exs):
+            try:
+                preds += generate(exs[i:i + bs], task)
+                i += bs
+            except torch.OutOfMemoryError:
+                if bs == 1:
+                    raise
+                bs = max(1, bs // 2)
+                print(f"\nout of GPU memory, retrying with batch size {bs}")
+            finally:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
             print(f"{task}: {len(preds)}/{len(exs)}", end="\r", flush=True)
         golds = [e["completion"][0]["content"] for e in exs]
 

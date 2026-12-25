@@ -14,6 +14,7 @@ Examples:
   python train.py --phase sft --data-dir DATA --output-dir OUT/sft --init-adapter OUT/cpt/final
 """
 import argparse, glob, json, math, os
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import torch
 from datasets import load_dataset
@@ -33,7 +34,7 @@ def gpu_profile():
 
 def auto_batch(vram, max_len):
     """Per-device batch for a ~4B model in 4-bit with gradient checkpointing."""
-    tokens = 4096 if vram < 20 else 12288 if vram < 30 else 32768 if vram < 50 else 65536
+    tokens = 2048 if vram < 20 else 12288 if vram < 30 else 32768 if vram < 50 else 65536
     return max(1, tokens // max_len)
 
 
