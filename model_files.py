@@ -52,6 +52,8 @@ def _copy(src, dst):
 
 
 def ensure_model(model_id, local_root="/content/models", drive_root=None):
+    if os.path.isdir(model_id) and model_dir_ok(model_id):  # already a local model folder
+        return model_id
     name = model_id.split("/")[-1]
     local = os.path.join(local_root, name)
     drive = os.path.join(drive_root, name) if drive_root else None
