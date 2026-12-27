@@ -29,7 +29,23 @@ def gpu_profile():
     if not torch.cuda.is_available():
         return {"name": "cpu", "vram": 0, "bf16": False}
     p = torch.cuda.get_device_properties(0)
-    return {"name": p.name, "vram": p.total_memory / 2**30, "bf16": torch.cuda.is_bf16_supported()}
+    # bf16 only with hardware support (A100/L4/H100, compute capability >= 8). torch.cuda.is_bf16_supported()
+    # also says True on a T4 (software emulation), which is slow and breaks TRL's fp32-accumulating loss kernel.
+    return {"name": p.name, "vram": p.total_memory / 2**30, "bf16": p.major >= 8, "cc": (p.major, p.minor)}
+
+
+def patch_trl_for_old_gpus(cc):
+    """TRL's chunked loss calls torch.addmm(..., out_dtype=float32), which needs compute capability >= 8.
+    On older GPUs (T4 = 7.5, V100 = 7.0) make it take its plain fp32 path instead."""
+    if cc[0] >= 8:
+        return
+    for mod in ("trl.kernels.chunked_logprob", "trl.kernels.chunked_divergence"):
+        try:
+            m = __import__(mod, fromlist=["_MM_OUT_DTYPE"])
+            if hasattr(m, "_MM_OUT_DTYPE"):
+                m._MM_OUT_DTYPE = False
+        except ImportError:
+            pass
 
 
 def auto_batch(vram, max_len):
@@ -66,6 +82,8 @@ def main():
     r = a.lora_r or (64 if cpt else 32)
     eff = a.effective_batch or (32 if cpt else 16)
     gpu = gpu_profile()
+    if "cc" in gpu:
+        patch_trl_for_old_gpus(gpu["cc"])
     bs = a.batch_size or (auto_batch(gpu["vram"], a.max_len) if gpu["vram"] else 1)
     bs = min(bs, eff)
     accum = max(1, math.ceil(eff / bs))
