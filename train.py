@@ -34,6 +34,19 @@ def gpu_profile():
     return {"name": p.name, "vram": p.total_memory / 2**30, "bf16": p.major >= 8, "cc": (p.major, p.minor)}
 
 
+def last_complete_checkpoint(folder):
+    """Newest checkpoint-N that was written completely (trainer_state.json is saved last). A checkpoint
+    cut off by a disconnect is skipped instead of crashing the resume."""
+    best = None
+    for d in glob.glob(os.path.join(folder, "checkpoint-*")):
+        n = os.path.basename(d).split("-")[-1]
+        if n.isdigit() and all(os.path.exists(os.path.join(d, f)) for f in
+                               ("trainer_state.json", "adapter_model.safetensors", "optimizer.pt")):
+            if best is None or int(n) > best[0]:
+                best = (int(n), d)
+    return best[1] if best else None
+
+
 PAUSED = 3  # exit code: stopped on purpose at the time limit, checkpoint saved
 
 
@@ -195,10 +208,10 @@ def main():
                          callbacks=[EarlyStoppingCallback(early_stopping_patience=3), timer])
     trainer.model.print_trainable_parameters()
 
-    resume = bool(glob.glob(os.path.join(a.output_dir, "checkpoint-*")))
+    resume = last_complete_checkpoint(a.output_dir)
     if resume:
-        print("resuming from last checkpoint in", a.output_dir)
-    trainer.train(resume_from_checkpoint=resume or None)
+        print("resuming from", resume)
+    trainer.train(resume_from_checkpoint=resume)
     if timer.paused:
         print(f"\n⏸ time limit reached: checkpoint saved at step {trainer.state.global_step}/{trainer.state.max_steps}."
               " Run again to continue from here.", flush=True)

@@ -31,19 +31,22 @@ python pipeline.py --work /content/drive/MyDrive/legal_llm --status   # progress
 python pipeline.py --work /content/drive/MyDrive/legal_llm --redo sft # redo a step and the ones after it
 ```
 
-## Kaggle (train in parts)
+## Colab and Kaggle on the same Drive folder (train in parts)
 
-Open `Indian_HC_Legal_LLM_Kaggle.ipynb` on Kaggle (**File → Import Notebook → GitHub**) and set
-**Accelerator: GPU T4 x2**, **Internet: On**, **Persistence: Files only**. Then, every session, run cells 1 and 2.
+`Indian_HC_Legal_LLM_Colab.ipynb` and `Indian_HC_Legal_LLM_Kaggle.ipynb` work on **one** folder,
+`MyDrive/legal_llm`, and continue **one** training run. Use whichever has GPU time, one at a time.
 
-* `CHUNK_MINUTES = 40`: each run trains this long, saves a checkpoint and stops (`⏸ Paused`). The next run
-  continues from there.
-* Checkpoints are also saved during training: every 25 steps (phase 1) and every 50 steps (phase 2), about
-  every 30 min on a T4.
-* `TRAIN_SIZE`: `small` (~5 GPU hours), `medium` (~10), `large` (~20). Kaggle gives ~30 GPU hours a week.
-* Everything is kept in `/kaggle/working/legal_llm`. That folder is limited to 20 GB, so base and merged
-  models stay on temporary disk and old checkpoints are deleted once a phase is done.
-* The same options work anywhere: `python pipeline.py --work DIR --max-minutes 40 --size medium`.
+* **Kaggle reaches Drive through rclone.** Set it up once, as the Kaggle notebook explains, with a secret
+  named `RCLONE_CONF`. Each run copies the progress from Drive, uploads new checkpoints about every 5 min,
+  and uploads everything at the end.
+* **Never both at once.** The running session keeps `legal_llm/lock.json` fresh. The other one stops with a
+  message. A lock left by a session that ended suddenly expires after 12 min (or use `FORCE = True`).
+* **Train in parts.** With `CHUNK_MINUTES = 40`, each run trains 40 min, saves and stops (`⏸ Paused`), and the
+  next run, on either platform, continues from there. Checkpoints are also saved every 25 steps (phase 1) and
+  every 50 steps (phase 2), about every 30 min on a T4.
+* A checkpoint is used only when it is complete, so a half-written or half-uploaded one is never resumed.
+  Once a phase is finished, its checkpoints are deleted (GBs each); its result stays in `final/`.
+* The same options work anywhere: `python pipeline.py --work DIR [--remote gdrive:legal_llm] --max-minutes 40`.
 
 ## Use in Ollama
 Download `indian-hc-legal-Q4_K_M.gguf` and `Modelfile` from `MyDrive/legal_llm/ollama/` into one folder, then:

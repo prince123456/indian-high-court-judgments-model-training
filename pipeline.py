@@ -19,7 +19,7 @@ continues from its last checkpoint. Just run the same command again.
   python pipeline.py --work ... --status                                 # show progress
   python pipeline.py --work ... --redo sft                               # redo a step and all after it
 """
-import argparse, datetime, glob, json, os, shutil, subprocess, sys, time
+import argparse, datetime, glob, json, os, shutil, socket, subprocess, sys, time, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STEPS = ["prepare", "build", "model", "eval_base", "cpt", "sft", "eval_sft", "merge", "gguf"]
@@ -32,8 +32,15 @@ SIZES = {  # training examples per phase when --size is given (T4: ~35 s per 16 
 }
 
 
+LOCK_STALE_MIN = 12  # a lock not refreshed for this long belongs to a session that has died
+
+
 class Paused(Exception):
     pass
+
+
+def platform_name():
+    return "kaggle" if os.path.isdir("/kaggle") else "colab" if os.path.isdir("/content") else socket.gethostname()
 
 
 def scratch_dir(work):
@@ -54,10 +61,20 @@ class Pipeline:
         self.merged_local = os.path.join(self.scratch, "merged")
         self.deadline = time.time() + a.max_minutes * 60 if a.max_minutes else 0
         self.pfile = os.path.join(a.work, "progress.json")
+        self.lockfile = os.path.join(a.work, "lock.json")
+        self.session = f"{platform_name()}-{uuid.uuid4().hex[:6]}"
+        self.sync, self.last_push, self.last_beat = None, time.time(), 0
+        if a.remote:  # Kaggle: the shared folder is on Google Drive, reached through rclone
+            sys.path.insert(0, HERE)
+            from drive_sync import DriveSync
+            self.sync = DriveSync(a.remote, a.work)
         for d in (self.work, self.text, self.data, self.runs):
             os.makedirs(d, exist_ok=True)
-        self.p = json.load(open(self.pfile)) if os.path.exists(self.pfile) else {"steps": {}}
         self.model_path = a.model_id
+        self.load()
+
+    def load(self):
+        self.p = json.load(open(self.pfile)) if os.path.exists(self.pfile) else {"steps": {}}
 
     # ------------------------------------------------------------------ bookkeeping
     def save(self):
@@ -66,16 +83,73 @@ class Pipeline:
         os.replace(tmp, self.pfile)
 
     def mark(self, step, **info):
-        self.p["steps"][step] = {"done": True, "at": datetime.datetime.now().isoformat(timespec="seconds"), **info}
+        self.p["steps"][step] = {"done": True, "at": datetime.datetime.now().isoformat(timespec="seconds"),
+                                 "by": platform_name(), **info}
         self.save()
+        self.push(force=True)
 
     def done(self, step):
         return self.p["steps"].get(step, {}).get("done", False)
 
+    # ------------------------------------------------------------------ one session at a time
+    def read_lock(self):
+        if self.sync:
+            self.sync.get_file("lock.json")
+        try:
+            return json.load(open(self.lockfile))
+        except Exception:
+            return None
+
+    def acquire(self):
+        lock = self.read_lock()
+        if lock and lock.get("session") != self.session and not self.a.force:
+            age = (time.time() - lock.get("beat", 0)) / 60
+            if age < LOCK_STALE_MIN:
+                sys.exit(f"\n■ Another session ({lock.get('platform')}) is using this folder: it was active "
+                         f"{age:.0f} min ago. Colab and Kaggle must take turns. Stop that one first, or wait "
+                         f"until {LOCK_STALE_MIN} min after it stopped. If you are sure it is not running, "
+                         "run again with --force (notebook: FORCE = True).")
+            print(f"(an old lock from {lock.get('platform')}, {age:.0f} min ago, was left by a session that ended)")
+        self.beat(force=True)
+
+    def beat(self, force=False):
+        if not force and time.time() - self.last_beat < 60:
+            return
+        self.last_beat = time.time()
+        tmp = self.lockfile + ".tmp"
+        json.dump({"session": self.session, "platform": platform_name(), "beat": time.time(),
+                   "at": datetime.datetime.now().isoformat(timespec="seconds")}, open(tmp, "w"))
+        os.replace(tmp, self.lockfile)
+        if self.sync:
+            self.sync.put_file("lock.json")
+
+    def release(self):
+        if os.path.exists(self.lockfile):
+            os.remove(self.lockfile)
+        if self.sync:
+            self.sync.delete_file("lock.json")
+
+    def push(self, force=False):
+        if self.sync and (force or time.time() - self.last_push > 300):
+            self.last_push = time.time()
+            try:
+                self.sync.push()
+            except Exception as e:  # a failed upload must not stop training; it is retried next time
+                print("! upload to Google Drive failed, will retry:", e, flush=True)
+
     def py(self, script, *args):
         cmd = [sys.executable, os.path.join(HERE, script), *map(str, args)]
         print("\n$", " ".join(cmd), flush=True)
-        r = subprocess.run(cmd, cwd=HERE)
+        proc = subprocess.Popen(cmd, cwd=HERE)
+        while True:
+            try:
+                proc.wait(timeout=30)
+                break
+            except subprocess.TimeoutExpired:
+                self.beat()
+                self.push()   # Kaggle: new checkpoints go to Drive every ~5 min
+        self.push(force=True)
+        r = proc
         if r.returncode == PAUSED:
             raise Paused()
         if r.returncode != 0:
@@ -237,12 +311,32 @@ class Pipeline:
         for s in STEPS[STEPS.index(step):]:
             for pth in paths.get(s, []):
                 shutil.rmtree(pth, ignore_errors=True) if os.path.isdir(pth) else (os.path.exists(pth) and os.remove(pth))
+                if self.sync:  # also on Drive, or the next pull would bring it back
+                    rel = os.path.relpath(pth, self.work)
+                    self.sync.rc("purge" if not rel.endswith(".json") else "deletefile",
+                                 f"{self.sync.remote}/{rel}", check=False)
         if STEPS.index(step) <= STEPS.index("cpt"):
             self.p.pop("profile", None)
         self.save()
         print(f"cleared '{step}' and every step after it")
 
-    def run(self):
+    def pull(self):
+        if self.sync:
+            self.sync.pull()
+            self.load()
+
+    def run(self, redo=None):
+        self.pull()
+        self.acquire()   # before changing anything: never two sessions on one folder
+        try:
+            if redo:
+                self.redo(redo)
+            self._run()
+        finally:
+            self.push(force=True)
+            self.release()
+
+    def _run(self):
         import torch
         gpu = torch.cuda.is_available() or self.a.allow_cpu
         last = self.a.stop_after or STEPS[-1]
@@ -283,14 +377,20 @@ def main():
     ap.add_argument("--size", choices=list(SIZES), help="how much to train (set before training starts)")
     ap.add_argument("--no-backups", action="store_true",
                     help="keep no copy of the base/merged model in --work (Kaggle: output is limited to 20 GB)")
+    ap.add_argument("--remote", help="rclone path of the shared Drive folder, e.g. gdrive:legal_llm (Kaggle)")
+    ap.add_argument("--force", action="store_true", help="ignore another session's lock (only if it is not running)")
     ap.add_argument("--allow-cpu", action="store_true", help=argparse.SUPPRESS)  # tests with a tiny model
     a = ap.parse_args()
     p = Pipeline(a)
     if a.status:
+        if p.sync:
+            p.sync.get_file("progress.json")
+            p.load()
+        lock = p.read_lock()
+        if lock:
+            print(f"lock: {lock.get('platform')} active {(time.time() - lock.get('beat', 0)) / 60:.0f} min ago")
         return p.status()
-    if a.redo:
-        p.redo(a.redo)
-    p.run()
+    p.run(a.redo)
 
 
 if __name__ == "__main__":
