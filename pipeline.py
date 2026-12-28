@@ -19,11 +19,28 @@ continues from its last checkpoint. Just run the same command again.
   python pipeline.py --work ... --status                                 # show progress
   python pipeline.py --work ... --redo sft                               # redo a step and all after it
 """
-import argparse, datetime, glob, json, os, shutil, subprocess, sys
+import argparse, datetime, glob, json, os, shutil, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STEPS = ["prepare", "build", "model", "eval_base", "cpt", "sft", "eval_sft", "merge", "gguf"]
 GPU_STEPS = {"model", "eval_base", "cpt", "sft", "eval_sft", "merge", "gguf"}
+PAUSED = 3  # train.py exit code: stopped at the time limit, checkpoint saved
+SIZES = {  # training examples per phase when --size is given (T4: ~35 s per 16 SFT examples)
+    "small": {"cpt": 1500, "sft": 6000, "sft_epochs": 1},     # T4: ~1.5 h + ~3.5 h
+    "medium": {"cpt": 3000, "sft": 12000, "sft_epochs": 1},   # T4: ~3 h + ~7 h
+    "large": {"cpt": 6000, "sft": 24000, "sft_epochs": 1},    # T4: ~6 h + ~14 h
+}
+
+
+class Paused(Exception):
+    pass
+
+
+def scratch_dir(work):
+    """Fast local disk for big temporary files (base model, merged model): not the saved folder."""
+    d = os.environ.get("SCRATCH") or ("/content" if os.path.isdir("/content") else os.path.join(work, "_local"))
+    os.makedirs(d, exist_ok=True)
+    return d
 
 
 class Pipeline:
@@ -33,7 +50,9 @@ class Pipeline:
         self.text, self.data, self.runs = (os.path.join(a.work, d) for d in ("text", "dataset", "runs"))
         self.ollama_dir = os.path.join(a.work, "ollama")
         self.merged_drive = os.path.join(a.work, "merged")
-        self.merged_local = "/content/merged" if os.path.isdir("/content") else os.path.join(a.work, "merged_local")
+        self.scratch = scratch_dir(a.work)
+        self.merged_local = os.path.join(self.scratch, "merged")
+        self.deadline = time.time() + a.max_minutes * 60 if a.max_minutes else 0
         self.pfile = os.path.join(a.work, "progress.json")
         for d in (self.work, self.text, self.data, self.runs):
             os.makedirs(d, exist_ok=True)
@@ -57,6 +76,8 @@ class Pipeline:
         cmd = [sys.executable, os.path.join(HERE, script), *map(str, args)]
         print("\n$", " ".join(cmd), flush=True)
         r = subprocess.run(cmd, cwd=HERE)
+        if r.returncode == PAUSED:
+            raise Paused()
         if r.returncode != 0:
             sys.exit(f"\n✗ {script} stopped (exit {r.returncode}). Fix the error above, then run the same command "
                      "again: finished steps are skipped and training resumes from its last checkpoint.")
@@ -71,13 +92,16 @@ class Pipeline:
         if "profile" not in self.p:
             import torch
             vram = torch.cuda.get_device_properties(0).total_memory / 2**30
-            if vram < 20:
+            if self.a.size:
+                prof = dict(SIZES[self.a.size])
+            elif vram < 20:
                 prof = {"cpt": 1500, "sft": 6000, "sft_epochs": 1}
             elif vram < 30:
                 prof = {"cpt": 6000, "sft": 20000, "sft_epochs": 2}
             else:
                 prof = {"cpt": 0, "sft": 0, "sft_epochs": 2}
             prof["gpu"] = torch.cuda.get_device_name(0)
+            prof["small_gpu"] = vram < 20
             self.p["profile"] = prof
             self.save()
         return self.p["profile"]
@@ -97,7 +121,9 @@ class Pipeline:
     def s_build(self):
         shards = self.n_shards()
         info = self.p["steps"].get("build", {})
-        if self.done("build") and info.get("shards") == shards and os.path.exists(os.path.join(self.data, "sft_train.jsonl")):
+        # shards == 0: the dataset was copied in without text/ (e.g. uploaded to Kaggle): keep it
+        if self.done("build") and (info.get("shards") == shards or shards == 0) \
+                and os.path.exists(os.path.join(self.data, "sft_train.jsonl")):
             return print("✓ build: done earlier", info)
         self.py("build_dataset.py", "--text-dir", self.text, "--out", self.data)
         stats = json.load(open(os.path.join(self.data, "stats.json")))
@@ -106,8 +132,8 @@ class Pipeline:
     def s_model(self):
         sys.path.insert(0, HERE)
         from model_files import ensure_model
-        self.model_path = ensure_model(self.a.model_id, "/content/models" if os.path.isdir("/content") else
-                                       os.path.join(self.work, "models_local"), os.path.join(self.work, "models"))
+        backup = None if self.a.no_backups else os.path.join(self.work, "models")
+        self.model_path = ensure_model(self.a.model_id, os.path.join(self.scratch, "models"), backup)
         print("✓ model:", self.model_path)
         self.mark("model", path=self.model_path)
 
@@ -134,18 +160,28 @@ class Pipeline:
                 "--output-dir", os.path.join(self.runs, phase), *extra]
         if n:
             args += ["--max-train-samples", n]
+        if self.deadline:
+            if self.deadline - time.time() < 15 * 60:  # loading the model + data alone takes ~10 min
+                raise Paused()
+            args += ["--deadline", int(self.deadline)]
         self.py("train.py", *args)
         self.mark(phase)
+        # the best adapter is in final/: drop the checkpoints (GBs each) to save space
+        for ck in glob.glob(os.path.join(self.runs, phase, "checkpoint-*")):
+            shutil.rmtree(ck, ignore_errors=True)
+
+    def small_gpu(self):
+        prof = self.profile()
+        return prof.get("small_gpu", bool(prof.get("sft")) and prof["sft"] <= 6000)
 
     def s_cpt(self):
-        self._train("cpt", ["--eval-every", 100])
+        # small GPUs (T4): a checkpoint about every 30 min and short evals, so a disconnect loses little
+        every = ["--eval-every", 25, "--max-eval-samples", 100] if self.small_gpu() else ["--eval-every", 100]
+        self._train("cpt", every)
 
     def s_sft(self):
         prof = self.profile()
-        # Small GPUs (T4) run short Colab sessions: save a checkpoint every 50 steps (~30 min) and
-        # keep each eval short, so a disconnect loses little.
-        small = bool(prof.get("sft")) and prof["sft"] <= 6000
-        every = ["--eval-every", 50, "--max-eval-samples", 150] if small else ["--eval-every", 200]
+        every = ["--eval-every", 50, "--max-eval-samples", 150] if self.small_gpu() else ["--eval-every", 200]
         self._train("sft", ["--init-adapter", os.path.join(self.runs, "cpt", "final"),
                             "--epochs", prof["sft_epochs"], *every])
 
@@ -155,10 +191,14 @@ class Pipeline:
     def s_merge(self):
         sys.path.insert(0, HERE)
         from model_files import model_dir_ok
-        if self.done("merge") and model_dir_ok(self.merged_drive):
-            return print("✓ merge: done earlier ->", self.merged_drive)
-        self.py("export.py", "merge", "--base", self.model_path, "--adapter", os.path.join(self.runs, "sft", "final"),
-                "--out", self.merged_local, "--drive-copy", self.merged_drive)
+        if self.done("merge") and (model_dir_ok(self.merged_drive) or model_dir_ok(self.merged_local)):
+            return print("✓ merge: done earlier")
+        if self.done("gguf"):
+            return print("✓ merge: not needed, the Ollama file is made")
+        args = ["--base", self.model_path, "--adapter", os.path.join(self.runs, "sft", "final"), "--out", self.merged_local]
+        if not self.a.no_backups:
+            args += ["--drive-copy", self.merged_drive]
+        self.py("export.py", "merge", *args)
         self.mark("merge")
 
     def s_gguf(self):
@@ -169,8 +209,12 @@ class Pipeline:
         if self.done("gguf") and gguf_ok(target) and os.path.exists(os.path.join(self.ollama_dir, "Modelfile")):
             return print("✓ gguf: done earlier ->", target)
         if not model_dir_ok(self.merged_local):
-            print("copying merged model from Drive to local disk...")
-            _copy(self.merged_drive, self.merged_local)
+            if model_dir_ok(self.merged_drive):
+                print("copying merged model from Drive to local disk...")
+                _copy(self.merged_drive, self.merged_local)
+            else:  # no backup kept (Kaggle): merge again, ~5 min
+                self.p["steps"].pop("merge", None)
+                self.s_merge()
         self.py("export.py", "gguf", "--merged", self.merged_local, "--out-dir", self.ollama_dir,
                 "--name", self.a.name, "--quant", self.a.quant)
         self.mark("gguf", file=target)
@@ -205,10 +249,15 @@ class Pipeline:
         for s in STEPS[: STEPS.index(last) + 1]:
             if s in GPU_STEPS and not gpu:
                 self.status()
-                return print(f"\n■ Next step '{s}' needs a GPU. Switch the runtime "
-                             "(Runtime > Change runtime type > T4 GPU), re-run the setup cell, and run this again.")
+                return print(f"\n■ Next step '{s}' needs a GPU. Colab: Runtime > Change runtime type > T4 GPU. "
+                             "Kaggle: Settings > Accelerator > GPU T4 x2. Then run the setup cell and this again.")
             print(f"\n========== {s} ==========", flush=True)
-            getattr(self, "s_" + s)()
+            try:
+                getattr(self, "s_" + s)()
+            except Paused:
+                self.status()
+                return print(f"\n⏸ Paused at '{s}' (time limit of {self.a.max_minutes} min). Everything so far is "
+                             "saved. Run the same cells again (next session) to continue from here.")
         self.status()
         if last == "gguf":
             print(f"\n★ Finished. Ollama files are in {self.ollama_dir}\n"
@@ -229,6 +278,11 @@ def main():
     ap.add_argument("--stop-after", choices=STEPS)
     ap.add_argument("--redo", choices=STEPS)
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--max-minutes", type=float, default=0,
+                    help="stop training cleanly (checkpoint saved) after this many minutes of this run; 0 = no limit")
+    ap.add_argument("--size", choices=list(SIZES), help="how much to train (set before training starts)")
+    ap.add_argument("--no-backups", action="store_true",
+                    help="keep no copy of the base/merged model in --work (Kaggle: output is limited to 20 GB)")
     ap.add_argument("--allow-cpu", action="store_true", help=argparse.SUPPRESS)  # tests with a tiny model
     a = ap.parse_args()
     p = Pipeline(a)

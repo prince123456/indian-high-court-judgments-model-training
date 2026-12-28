@@ -31,6 +31,20 @@ python pipeline.py --work /content/drive/MyDrive/legal_llm --status   # progress
 python pipeline.py --work /content/drive/MyDrive/legal_llm --redo sft # redo a step and the ones after it
 ```
 
+## Kaggle (train in parts)
+
+Open `Indian_HC_Legal_LLM_Kaggle.ipynb` on Kaggle (**File → Import Notebook → GitHub**) and set
+**Accelerator: GPU T4 x2**, **Internet: On**, **Persistence: Files only**. Then, every session, run cells 1 and 2.
+
+* `CHUNK_MINUTES = 40`: each run trains this long, saves a checkpoint and stops (`⏸ Paused`). The next run
+  continues from there.
+* Checkpoints are also saved during training: every 25 steps (phase 1) and every 50 steps (phase 2), about
+  every 30 min on a T4.
+* `TRAIN_SIZE`: `small` (~5 GPU hours), `medium` (~10), `large` (~20). Kaggle gives ~30 GPU hours a week.
+* Everything is kept in `/kaggle/working/legal_llm`. That folder is limited to 20 GB, so base and merged
+  models stay on temporary disk and old checkpoints are deleted once a phase is done.
+* The same options work anywhere: `python pipeline.py --work DIR --max-minutes 40 --size medium`.
+
 ## Use in Ollama
 Download `indian-hc-legal-Q4_K_M.gguf` and `Modelfile` from `MyDrive/legal_llm/ollama/` into one folder, then:
 ```bash

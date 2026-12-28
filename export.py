@@ -83,7 +83,8 @@ def setup_llama_cpp():
 def gguf(merged, out_dir, name, quant_type="Q4_K_M", system_prompt=""):
     quant = setup_llama_cpp()
     os.makedirs(out_dir, exist_ok=True)
-    tmp = "/content/gguf_tmp" if os.path.isdir("/content") else os.path.join(out_dir, "tmp")
+    scratch = os.environ.get("SCRATCH") or ("/content" if os.path.isdir("/content") else None)
+    tmp = os.path.join(scratch, "gguf_tmp") if scratch else os.path.join(out_dir, "tmp")
     os.makedirs(tmp, exist_ok=True)
     f16 = os.path.join(tmp, f"{name}-F16.gguf")
     final_name = f"{name}-{quant_type}.gguf"
@@ -102,6 +103,7 @@ def gguf(merged, out_dir, name, quant_type="Q4_K_M", system_prompt=""):
     with open(os.path.join(out_dir, "Modelfile"), "w") as f:
         f.write(MODELFILE_TEMPLATE.format(name=name, gguf=final_name, system=system_prompt))
     os.remove(f16)
+    os.remove(local_q)
     print("Ollama files ready in", out_dir)
     return dst
 

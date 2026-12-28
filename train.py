@@ -13,13 +13,13 @@ Examples:
   python train.py --phase cpt --data-dir DATA --output-dir OUT/cpt
   python train.py --phase sft --data-dir DATA --output-dir OUT/sft --init-adapter OUT/cpt/final
 """
-import argparse, glob, json, math, os
+import argparse, glob, json, math, os, sys, time
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import torch
 from datasets import load_dataset
 from peft import LoraConfig, PeftModel, prepare_model_for_kbit_training
-from transformers import AutoModelForCausalLM, AutoTokenizer, EarlyStoppingCallback, set_seed
+from transformers import AutoModelForCausalLM, AutoTokenizer, EarlyStoppingCallback, TrainerCallback, set_seed
 from trl import SFTConfig, SFTTrainer
 
 DEFAULT_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
@@ -32,6 +32,28 @@ def gpu_profile():
     # bf16 only with hardware support (A100/L4/H100, compute capability >= 8). torch.cuda.is_bf16_supported()
     # also says True on a T4 (software emulation), which is slow and breaks TRL's fp32-accumulating loss kernel.
     return {"name": p.name, "vram": p.total_memory / 2**30, "bf16": p.major >= 8, "cc": (p.major, p.minor)}
+
+
+PAUSED = 3  # exit code: stopped on purpose at the time limit, checkpoint saved
+
+
+class TimeLimit(TrainerCallback):
+    """Save a checkpoint and stop before `deadline` (unix time), so a session that is about to end
+    (Kaggle/Colab time limit, or a chunk size you chose) loses nothing."""
+
+    def __init__(self, deadline):
+        self.deadline, self.paused, self.last, self.step_time = deadline, False, None, 0.0
+
+    def on_step_end(self, args, state, control, **kw):
+        now = time.time()
+        if self.last is not None:
+            self.step_time = max(self.step_time * 0.8, now - self.last)  # slow to forget a slow step
+        self.last = now
+        if self.deadline and now + 2 * self.step_time + 120 > self.deadline and state.global_step < state.max_steps:
+            self.paused = True
+            control.should_save = True
+            control.should_training_stop = True
+        return control
 
 
 def patch_trl_for_old_gpus(cc):
@@ -73,6 +95,8 @@ def main():
     ap.add_argument("--eval-every", type=int, default=200)
     ap.add_argument("--no-4bit", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--deadline", type=float, default=0,
+                    help="unix time: save a checkpoint and pause (exit code 3) before this time")
     a = ap.parse_args()
     set_seed(a.seed)
 
@@ -125,6 +149,10 @@ def main():
     ds = load_dataset("json", data_files=files)
     keep = ["text"] if cpt else ["prompt", "completion"]
     ds = ds.select_columns(keep)
+    if a.max_train_samples and not cpt:
+        # filter only a sample instead of all ~115k examples (saves ~5 min per session); same seed = same sample
+        ds["train"] = ds["train"].shuffle(seed=a.seed).select(range(min(int(a.max_train_samples * 1.15) + 100,
+                                                                        len(ds["train"]))))
     if not cpt:
         # drop (do not truncate) examples longer than max_len: truncating would cut off the answer
         def fits(ex):
@@ -161,15 +189,20 @@ def main():
         logging_steps=10, report_to="none", seed=a.seed,
         dataloader_num_workers=2 if torch.cuda.is_available() else 0,
     )
+    timer = TimeLimit(a.deadline)
     trainer = SFTTrainer(model=model, args=cfg, train_dataset=ds["train"], eval_dataset=ds["validation"],
                          processing_class=tok, peft_config=peft_config,
-                         callbacks=[EarlyStoppingCallback(early_stopping_patience=3)])
+                         callbacks=[EarlyStoppingCallback(early_stopping_patience=3), timer])
     trainer.model.print_trainable_parameters()
 
     resume = bool(glob.glob(os.path.join(a.output_dir, "checkpoint-*")))
     if resume:
         print("resuming from last checkpoint in", a.output_dir)
     trainer.train(resume_from_checkpoint=resume or None)
+    if timer.paused:
+        print(f"\n⏸ time limit reached: checkpoint saved at step {trainer.state.global_step}/{trainer.state.max_steps}."
+              " Run again to continue from here.", flush=True)
+        sys.exit(PAUSED)
 
     final = os.path.join(a.output_dir, "final")
     trainer.save_model(final)
