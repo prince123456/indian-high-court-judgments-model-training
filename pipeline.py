@@ -142,8 +142,12 @@ class Pipeline:
 
     def s_sft(self):
         prof = self.profile()
+        # Small GPUs (T4) run short Colab sessions: save a checkpoint every 50 steps (~30 min) and
+        # keep each eval short, so a disconnect loses little.
+        small = bool(prof.get("sft")) and prof["sft"] <= 6000
+        every = ["--eval-every", 50, "--max-eval-samples", 150] if small else ["--eval-every", 200]
         self._train("sft", ["--init-adapter", os.path.join(self.runs, "cpt", "final"),
-                            "--epochs", prof["sft_epochs"], "--eval-every", 200])
+                            "--epochs", prof["sft_epochs"], *every])
 
     def s_eval_sft(self):
         self._eval("eval_sft", os.path.join(self.runs, "sft", "final"))
