@@ -48,6 +48,31 @@ python pipeline.py --work /content/drive/MyDrive/legal_llm --redo sft # redo a s
   Once a phase is finished, its checkpoints are deleted (GBs each); its result stays in `final/`.
 * The same options work anywhere: `python pipeline.py --work DIR [--remote gdrive:legal_llm] --max-minutes 40`.
 
+## Second model: Supreme Court of India (all judgments)
+
+A separate model trained on **every** English judgment in
+[AWS Open Data – Indian Supreme Court Judgments](https://registry.opendata.aws/indian-supreme-court-judgments/)
+(1950 to today, about 43,600 judgments, 21 GB of PDFs). It has its own Drive folder, `MyDrive/sc_legal_llm`,
+and its own notebooks, so it never touches the High Court model in `MyDrive/legal_llm`.
+
+* `Indian_SC_Legal_LLM_Colab.ipynb` and `Indian_SC_Legal_LLM_Kaggle.ipynb` work on the same Drive folder and take turns,
+  like the High Court notebooks. Each run trains 50 minutes (`CHUNK_MINUTES = 50`), saves a checkpoint and stops.
+  The next run, on either platform, continues from that checkpoint.
+* `prepare_sc.py` streams every year's tar, extracts the text, removes the law report's margin letters and joins the
+  metadata by file name (`<path>_EN.pdf`).
+* `build_dataset_sc.py`:
+  * **Phase 1:** the opening (headnote and start) of every judgment.
+  * **Phase 2:** one task per judgment, so all are covered once:
+    * **headnote:** judgment body → the reporter's headnote (found in about 95% of judgments)
+    * **extract:** parties, case number, date, bench and citations, each checked against the text
+    * **outcome:** allowed / dismissed / partly allowed / disposed of / withdrawn / remanded / referred to a larger bench / reference answered
+  * Val and test (3%) are kept apart by judgment.
+* `pipeline.py --source sc` runs it, and the Ollama model is `indian-sc-legal`. Training on everything
+  (`TRAIN_SIZE = 'all'`) takes about 50–60 T4 GPU hours, which is 60–70 runs of 50 minutes. `TRAIN_SIZE = 'quick'`
+  makes a first model in about 12 hours.
+* The model learns Supreme Court language and these tasks. It won't reliably recall details of a judgment it is not
+  shown, so always give it the judgment text.
+
 ## Use in Ollama
 Download `indian-hc-legal-Q4_K_M.gguf` and `Modelfile` from `MyDrive/legal_llm/ollama/` into one folder, then:
 ```bash

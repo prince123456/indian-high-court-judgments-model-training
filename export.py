@@ -12,7 +12,7 @@ import argparse, os, shutil, subprocess, sys
 from model_files import _copy, model_dir_ok
 
 LLAMA_CPP = os.environ.get("LLAMA_CPP_DIR", "/content/llama.cpp")
-MODELFILE_TEMPLATE = '''# Ollama model: Indian High Court judgments assistant
+MODELFILE_TEMPLATE = '''# Ollama model: {title}
 # Usage (in the folder that holds this file and the .gguf file):
 #   ollama create {name} -f Modelfile
 #   ollama run {name}
@@ -80,7 +80,7 @@ def setup_llama_cpp():
     return quant
 
 
-def gguf(merged, out_dir, name, quant_type="Q4_K_M", system_prompt=""):
+def gguf(merged, out_dir, name, quant_type="Q4_K_M", system_prompt="", title="Indian judgments assistant"):
     quant = setup_llama_cpp()
     os.makedirs(out_dir, exist_ok=True)
     scratch = os.environ.get("SCRATCH") or ("/content" if os.path.isdir("/content") else None)
@@ -101,7 +101,7 @@ def gguf(merged, out_dir, name, quant_type="Q4_K_M", system_prompt=""):
         sys.exit("copy to Drive is incomplete, run again")
     os.replace(dst + ".partial", dst)
     with open(os.path.join(out_dir, "Modelfile"), "w") as f:
-        f.write(MODELFILE_TEMPLATE.format(name=name, gguf=final_name, system=system_prompt))
+        f.write(MODELFILE_TEMPLATE.format(name=name, gguf=final_name, system=system_prompt, title=title))
     os.remove(f16)
     os.remove(local_q)
     print("Ollama files ready in", out_dir)
@@ -117,12 +117,18 @@ def main():
     g = sub.add_parser("gguf")
     g.add_argument("--merged", required=True); g.add_argument("--out-dir", required=True)
     g.add_argument("--name", default="indian-hc-legal"); g.add_argument("--quant", default="Q4_K_M")
+    g.add_argument("--source", choices=["hc", "sc"], default="hc")
     a = ap.parse_args()
     if a.cmd == "merge":
         merge(a.base, a.adapter, a.out, a.drive_copy)
     else:
-        from build_dataset import SYSTEM
-        gguf(a.merged, a.out_dir, a.name, a.quant, SYSTEM)
+        if a.source == "sc":
+            from build_dataset_sc import SYSTEM
+            title = "Supreme Court of India judgments assistant"
+        else:
+            from build_dataset import SYSTEM
+            title = "Indian High Court judgments assistant"
+        gguf(a.merged, a.out_dir, a.name, a.quant, SYSTEM, title)
 
 
 if __name__ == "__main__":

@@ -118,6 +118,7 @@ def extract(args):
             raw = "\n".join(p.get_text() for p in doc)
     except Exception as e:  # corrupt / placeholder files (HTML error pages saved as .pdf)
         return name, None, f"bad_pdf:{type(e).__name__}"
+    raw = re.sub(r"([\ufb00-\ufb06]) (?=[a-z])", r"\1", raw)  # "Scientiﬁ c" -> "Scientiﬁc" (PDF ligature + stray space)
     text = clean_text(raw)
     if len(text) < min_chars:
         return name, None, "too_short_or_scanned"

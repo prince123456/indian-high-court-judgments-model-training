@@ -1,5 +1,6 @@
 """
 One command that runs the whole pipeline and RESUMES from where it stopped.
+Two models, each in its own folder: --source hc (High Court, default) and --source sc (Supreme Court).
 
 Everything is stored under --work (a Google Drive folder). Each step checks whether its
 result is already there and skips it if so; a step that was interrupted (Colab disconnect)
@@ -33,6 +34,16 @@ SIZES = {  # training examples per phase when --size is given (T4: ~35 s per 16 
 
 
 LOCK_STALE_MIN = 12  # a lock not refreshed for this long belongs to a session that has died
+
+
+SC_SIZES = {  # Supreme Court model (--source sc); every judgment is in the data either way
+    "all": {"cpt": 0, "sft": 0, "sft_epochs": 1},          # train on all of it (~43k judgments): T4 ~50-60 h
+    "quick": {"cpt": 8000, "sft": 10000, "sft_epochs": 1},  # a first usable model: T4 ~12 h
+}
+SOURCES = {"hc": {"prepare": "prepare_data.py", "build": "build_dataset.py", "years": "2010-2025",
+                  "name": "indian-hc-legal"},
+           "sc": {"prepare": "prepare_sc.py", "build": "build_dataset_sc.py", "years": "1950-2026",
+                  "name": "indian-sc-legal"}}
 
 
 class Paused(Exception):
@@ -75,6 +86,11 @@ class Pipeline:
 
     def load(self):
         self.p = json.load(open(self.pfile)) if os.path.exists(self.pfile) else {"steps": {}}
+        src = self.p.get("source", "hc" if self.p["steps"] else self.a.source)
+        if src != self.a.source:
+            sys.exit(f"\n■ The folder {self.work} holds the '{src}' model, but this run is for '{self.a.source}'. "
+                     "Use a separate folder for each model (High Court: legal_llm, Supreme Court: sc_legal_llm).")
+        self.p["source"] = src
 
     # ------------------------------------------------------------------ bookkeeping
     def save(self):
@@ -166,7 +182,9 @@ class Pipeline:
         if "profile" not in self.p:
             import torch
             vram = torch.cuda.get_device_properties(0).total_memory / 2**30
-            if self.a.size:
+            if self.a.source == "sc":
+                prof = dict(SC_SIZES[self.a.size if self.a.size in SC_SIZES else "all"])
+            elif self.a.size in SIZES:
                 prof = dict(SIZES[self.a.size])
             elif vram < 20:
                 prof = {"cpt": 1500, "sft": 6000, "sft_epochs": 1}
@@ -183,13 +201,19 @@ class Pipeline:
     # ------------------------------------------------------------------ steps
     def s_prepare(self):
         a = self.a
-        want = {"years": a.years, "courts": a.courts or "all", "max_docs_per_bench": a.max_docs_per_bench}
+        if a.source == "sc":
+            want = {"years": a.years}
+        else:
+            want = {"years": a.years, "courts": a.courts or "all", "max_docs_per_bench": a.max_docs_per_bench}
         info = self.p["steps"].get("prepare", {})
         if self.done("prepare") and all(info.get(k) == v for k, v in want.items()):
             return print("✓ prepare: done earlier", info)
         # new settings: already-finished partitions are still skipped, only new ones are read
-        self.py("prepare_data.py", "--out", self.text, "--years", a.years, "--courts", a.courts,
-                "--max-docs-per-bench", a.max_docs_per_bench, "--workers", os.cpu_count() or 2)
+        if a.source == "sc":
+            self.py("prepare_sc.py", "--out", self.text, "--years", a.years, "--workers", os.cpu_count() or 2)
+        else:
+            self.py("prepare_data.py", "--out", self.text, "--years", a.years, "--courts", a.courts,
+                    "--max-docs-per-bench", a.max_docs_per_bench, "--workers", os.cpu_count() or 2)
         self.mark("prepare", shards=self.n_shards(), **want)
 
     def s_build(self):
@@ -199,7 +223,7 @@ class Pipeline:
         if self.done("build") and (info.get("shards") == shards or shards == 0) \
                 and os.path.exists(os.path.join(self.data, "sft_train.jsonl")):
             return print("✓ build: done earlier", info)
-        self.py("build_dataset.py", "--text-dir", self.text, "--out", self.data)
+        self.py(SOURCES[self.a.source]["build"], "--text-dir", self.text, "--out", self.data)
         stats = json.load(open(os.path.join(self.data, "stats.json")))
         self.mark("build", shards=shards, sft_train=stats.get("sft_train"), cpt_train_docs=stats.get("cpt_train_docs"))
 
@@ -290,7 +314,7 @@ class Pipeline:
                 self.p["steps"].pop("merge", None)
                 self.s_merge()
         self.py("export.py", "gguf", "--merged", self.merged_local, "--out-dir", self.ollama_dir,
-                "--name", self.a.name, "--quant", self.a.quant)
+                "--name", self.a.name, "--quant", self.a.quant, "--source", self.a.source)
         self.mark("gguf", file=target)
 
     # ------------------------------------------------------------------ driver
@@ -362,25 +386,30 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--work", required=True)
     ap.add_argument("--model-id", default="Qwen/Qwen3-4B-Instruct-2507")
-    ap.add_argument("--years", default="2010-2025")
+    ap.add_argument("--source", choices=list(SOURCES), default="hc",
+                    help="hc = High Court model (legal_llm), sc = Supreme Court model (sc_legal_llm)")
+    ap.add_argument("--years", default=None, help="default: hc 2010-2025, sc 1950-2026 (all)")
     ap.add_argument("--courts", default="")
     ap.add_argument("--max-docs-per-bench", type=int, default=200)
     ap.add_argument("--eval-n", type=int, default=200)
     ap.add_argument("--skip-eval-base", action="store_true")
-    ap.add_argument("--name", default="indian-hc-legal")
+    ap.add_argument("--name", default=None, help="Ollama model name (default: indian-hc-legal / indian-sc-legal)")
     ap.add_argument("--quant", default="Q4_K_M", help="Q4_K_M (~2.5 GB, recommended), Q5_K_M, Q8_0 (~4.3 GB)")
     ap.add_argument("--stop-after", choices=STEPS)
     ap.add_argument("--redo", choices=STEPS)
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--max-minutes", type=float, default=0,
                     help="stop training cleanly (checkpoint saved) after this many minutes of this run; 0 = no limit")
-    ap.add_argument("--size", choices=list(SIZES), help="how much to train (set before training starts)")
+    ap.add_argument("--size", choices=list(SIZES) + list(SC_SIZES),
+                    help="how much to train, set before training starts (hc: small/medium/large, sc: all/quick)")
     ap.add_argument("--no-backups", action="store_true",
                     help="keep no copy of the base/merged model in --work (Kaggle: output is limited to 20 GB)")
     ap.add_argument("--remote", help="rclone path of the shared Drive folder, e.g. gdrive:legal_llm (Kaggle)")
     ap.add_argument("--force", action="store_true", help="ignore another session's lock (only if it is not running)")
     ap.add_argument("--allow-cpu", action="store_true", help=argparse.SUPPRESS)  # tests with a tiny model
     a = ap.parse_args()
+    a.years = a.years or SOURCES[a.source]["years"]
+    a.name = a.name or SOURCES[a.source]["name"]
     p = Pipeline(a)
     if a.status:
         if p.sync:

@@ -3,6 +3,7 @@ Stage 4 - Evaluate on the held-out test split (cases never seen in training).
 
   extraction: valid-JSON rate, exact match per field, F1 on the judge list
   outcome:    accuracy and macro-F1 over the normalized disposal labels
+  headnote:   ROUGE-L F1 against the reporter's headnote (Supreme Court model)
 
 Run it once with --adapter none (the base model) and once with your adapter to see the gain.
   python evaluate.py --data-dir DATA --adapter OUT/sft/final --out OUT/eval_sft.json
@@ -14,7 +15,9 @@ from collections import Counter, defaultdict
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from build_dataset import LABELS
+from build_dataset import LABELS as HC_LABELS
+from build_dataset_sc import LABELS as SC_LABELS
+LABELS = list(dict.fromkeys(HC_LABELS + SC_LABELS))
 
 DEFAULT_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
 
@@ -38,6 +41,22 @@ def parse_label(s):
         if lab in s.replace(" ", "_"):
             return lab
     return "UNPARSEABLE"
+
+
+def rouge_l(ref, hyp):
+    """ROUGE-L F1 on words (no extra package)"""
+    r, h = re.findall(r"\w+", ref.lower()), re.findall(r"\w+", hyp.lower())
+    if not r or not h:
+        return 0.0
+    prev = [0] * (len(h) + 1)
+    for a in r:
+        cur = [0]
+        for j, b in enumerate(h):
+            cur.append(prev[j] + 1 if a == b else max(prev[j + 1], cur[j]))
+        prev = cur
+    lcs = prev[-1]
+    p, rc = lcs / len(h), lcs / len(r)
+    return 2 * p * rc / (p + rc) if lcs else 0.0
 
 
 def macro_f1(gold, pred):
@@ -97,7 +116,7 @@ def main():
         texts = [tok.apply_chat_template(e["prompt"], tokenize=False, add_generation_prompt=True) for e in batch]
         enc = tok(texts, return_tensors="pt", padding=True, add_special_tokens=False).to(model.device)
         with torch.inference_mode():
-            out = model.generate(**enc, max_new_tokens=256 if task == "extract" else 12,
+            out = model.generate(**enc, max_new_tokens={"extract": 256, "headnote": 450}.get(task, 12),
                                  do_sample=False, pad_token_id=tok.pad_token_id)
         return tok.batch_decode(out[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)
 
@@ -125,6 +144,9 @@ def main():
             report["outcome"] = {"n": len(p), "accuracy": sum(x == y for x, y in zip(p, golds)) / len(p),
                                  "macro_f1": macro_f1(golds, p),
                                  "confusions": Counter(f"{g}->{x}" for g, x in zip(golds, p) if g != x).most_common(10)}
+        elif task == "headnote":
+            sc = [rouge_l(g, p) for g, p in zip(golds, preds)]
+            report["headnote"] = {"n": len(sc), "rougeL_f1": sum(sc) / len(sc)}
         else:
             field_ok, field_n, jf1, valid = Counter(), Counter(), [], 0
             for g, pr in zip(golds, preds):
