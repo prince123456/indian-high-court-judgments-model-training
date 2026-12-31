@@ -14,6 +14,7 @@ Settings (environment variables when you deploy):
 """
 import os
 import subprocess
+import threading
 
 import modal
 
@@ -25,9 +26,14 @@ MODELS = "/models"
 PORT = 8000
 
 volume = modal.Volume.from_name("legal-llm-models", create_if_missing=True)
-image = (modal.Image.debian_slim(python_version="3.12")
-         .uv_pip_install("vllm==0.36.0")
-         .env({"HF_HUB_OFFLINE": "1", "VLLM_LOGGING_LEVEL": "WARNING", "MODEL_FOLDER": MODEL_FOLDER}))
+if os.environ.get("VLLM_IMAGE_ID"):   # an image already built with the same packages (faster deploys)
+    image = modal.Image.from_id(os.environ["VLLM_IMAGE_ID"]).env({"MODEL_FOLDER": MODEL_FOLDER})
+else:
+    image = (modal.Image.debian_slim(python_version="3.12")
+             .apt_install("build-essential")      # Triton compiles GPU kernels at startup and needs gcc
+             .uv_pip_install("vllm==0.36.0")
+             .env({"HF_HUB_OFFLINE": "1", "VLLM_LOGGING_LEVEL": "WARNING", "CC": "gcc",
+                   "MODEL_FOLDER": MODEL_FOLDER}))
 app = modal.App("indian-legal-llm")
 
 
@@ -40,7 +46,7 @@ def serve():
     path = f"{MODELS}/{MODEL_FOLDER}"
     if not os.path.exists(f"{path}/config.json"):
         raise RuntimeError(f"no model in the volume at {path}: run the upload step of Deploy_to_Modal.ipynb")
-    subprocess.Popen([
+    proc = subprocess.Popen([
         "vllm", "serve", path,
         "--served-model-name", MODEL_FOLDER,
         "--host", "0.0.0.0", "--port", str(PORT),
@@ -48,3 +54,10 @@ def serve():
         "--max-model-len", "16384",         # chat history + a pasted judgment (Qwen3-4B reads far more)
         "--gpu-memory-utilization", "0.90",
     ])
+
+    def exit_if_vllm_dies():
+        # without this, a crash leaves Modal waiting for port 8000 until startup_timeout (15 minutes of GPU time)
+        code = proc.wait()
+        print(f"vllm exited with code {code}", flush=True)
+        os._exit(1)
+    threading.Thread(target=exit_if_vllm_dies, daemon=True).start()
