@@ -138,7 +138,12 @@ def test_stripe_webhook():
 @pytest.mark.anyio
 async def test_real_api_streaming(monkeypatch):
     """The OpenAI-compatible streaming client, against a fake vLLM response."""
+    health_calls = []
+
     def handler(request):
+        if request.url.path == "/health":     # the first check says "still starting", the second "ready"
+            health_calls.append(1)
+            return httpx.Response(303 if len(health_calls) == 1 else 200)
         assert request.headers["authorization"] == "Bearer k" and request.url.path == "/v1/chat/completions"
         body = json.loads(request.content)
         assert body["stream"] and body["max_tokens"] == 50
@@ -148,8 +153,12 @@ async def test_real_api_streaming(monkeypatch):
         return httpx.Response(200, text=text, headers={"content-type": "text/event-stream"})
     monkeypatch.setattr(config, "LLM_BASE_URL", "https://fake")
     monkeypatch.setattr(config, "LLM_API_KEY", "k")
+    monkeypatch.setattr(llm, "RETRY_SECONDS", 0)
     out = [x async for x in llm.stream_answer([{"role": "user", "content": "hi"}], 50, transport=httpx.MockTransport(handler))]
     assert out == [("delta", "Hello"), ("delta", " world"), ("usage", 42)]
+    assert len(health_calls) == 2
+    health_calls.clear()
+    assert await llm.model_ready(transport=httpx.MockTransport(handler)) is True
 
 
 def test_history_trimming():

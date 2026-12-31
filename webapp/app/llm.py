@@ -1,5 +1,7 @@
 """Talks to the model API (vLLM's OpenAI-compatible endpoint on Modal) and streams the answer."""
+import asyncio
 import json
+import time
 
 import httpx
 
@@ -33,6 +35,42 @@ def estimate_tokens(text):
     return max(1, len(text) // 4)
 
 
+RETRY_SECONDS = 3
+
+
+async def _ready(client, max_wait):
+    """Poll the model API's /health until it answers 200 or max_wait seconds pass. Returns True if ready.
+
+    A cold start (GPU container starting, model loading) takes about 3 minutes, but Modal ends every web
+    request after 150 seconds, the website's own requests too. So no single request waits out a cold start:
+    the browser calls /api/model/wake (which waits here at most WAKE_SECONDS) until the model is ready.
+    """
+    deadline = time.monotonic() + max_wait
+    while True:
+        left = deadline - time.monotonic()
+        try:
+            r = await client.get(f"{config.LLM_BASE_URL}/health",
+                                 timeout=httpx.Timeout(max(5, min(60, left)), connect=30))
+            if r.status_code == 200:
+                return True
+        except httpx.HTTPError:
+            pass
+        if time.monotonic() + RETRY_SECONDS > deadline:
+            return False
+        await asyncio.sleep(RETRY_SECONDS)
+
+
+WAKE_SECONDS = 100
+
+
+async def model_ready(max_wait=WAKE_SECONDS, transport=None):
+    """Wake the model API if it is asleep and wait up to max_wait seconds for it. True once it can answer."""
+    if config.LLM_BASE_URL == "mock":
+        return True
+    async with httpx.AsyncClient(transport=transport) as client:
+        return await _ready(client, max_wait)
+
+
 async def stream_answer(messages, max_tokens, transport=None):
     """Yields ("delta", text) pieces, then ("usage", total_tokens)."""
     if config.LLM_BASE_URL == "mock":
@@ -49,6 +87,8 @@ async def stream_answer(messages, max_tokens, transport=None):
     # a cold start (GPU container starting, model loading) can take 1-3 minutes
     timeout = httpx.Timeout(connect=30, read=300, write=60, pool=30)
     async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
+        if not await _ready(client, WAKE_SECONDS):
+            raise RuntimeError("model API did not become ready")
         async with client.stream("POST", f"{config.LLM_BASE_URL}/v1/chat/completions",
                                  json=body, headers=headers) as r:
             if r.status_code != 200:

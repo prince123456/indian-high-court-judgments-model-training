@@ -189,6 +189,13 @@ def delete_matter(matter_id: int, user=Depends(auth.current_user), db=Depends(ge
     return {"ok": True}
 
 
+@app.post("/api/model/wake")
+async def wake_model(user=Depends(auth.current_user)):
+    """Starts the model if it is asleep. Waits at most ~100 s, under Modal's 150 s limit per request:
+    the browser calls it again until it says ready, then sends the question."""
+    return {"ready": await llm.model_ready()}
+
+
 class Ask(BaseModel):
     question: str = Field(min_length=1, max_length=100000)
 
