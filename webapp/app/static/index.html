@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Legal AI Assistant</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<!-- sign in / sign up -->
+<section id="auth" class="auth hidden">
+  <div class="auth-card">
+    <h1 class="brand-name">Legal AI Assistant</h1>
+    <p class="muted">Ask questions about Indian law and judgments. Keep each client's matter in its own chat.</p>
+    <div class="tabs"><button data-tab="login" class="tab active">Sign in</button><button data-tab="register" class="tab">Create account</button></div>
+    <form id="auth-form">
+      <label class="reg-only hidden">Your name<input name="name" maxlength="120" autocomplete="name"></label>
+      <label>Email<input name="email" type="email" required maxlength="255" autocomplete="email"></label>
+      <label>Password<input name="password" type="password" required minlength="8" maxlength="200" autocomplete="current-password"></label>
+      <label class="reg-only hidden">I am
+        <select name="user_type"><option value="lawyer">a lawyer / legal professional</option><option value="individual" selected>an individual looking for legal information</option></select>
+      </label>
+      <p id="auth-error" class="error"></p>
+      <button class="primary wide" type="submit" id="auth-submit">Sign in</button>
+    </form>
+  </div>
+</section>
+
+<!-- chat -->
+<section id="chat" class="layout hidden">
+  <aside class="sidebar" id="sidebar">
+    <div class="side-top">
+      <div class="brand-name small">Legal AI Assistant</div>
+      <button class="primary wide" id="new-matter">+ New matter</button>
+      <input id="search" class="search" placeholder="Search clients or chats" maxlength="100">
+    </div>
+    <nav id="matter-list" class="matter-list"></nav>
+    <div class="side-bottom">
+      <div class="usage">
+        <div class="usage-row"><span id="plan-name">Free</span><button class="link" id="upgrade">Upgrade</button></div>
+        <div class="meter"><div id="meter-fill"></div></div>
+        <div class="muted tiny" id="usage-text"></div>
+      </div>
+      <div class="user-row"><span id="user-name" class="ellipsis"></span>
+        <span><a href="/admin" id="admin-link" class="link hidden">Admin</a> <button class="link" id="logout">Sign out</button></span></div>
+    </div>
+  </aside>
+  <main class="main">
+    <header class="chat-head">
+      <button class="icon" id="toggle-side" title="Menu">☰</button>
+      <div class="head-text"><div id="head-client" class="head-client"></div><div id="head-title" class="head-title"></div></div>
+      <span class="head-actions hidden" id="head-actions"><button class="link" id="rename">Rename</button><button class="link danger" id="delete">Delete</button></span>
+    </header>
+    <div id="messages" class="messages">
+      <div class="empty" id="empty">
+        <h2>Start with a client matter</h2>
+        <p class="muted">Create a matter for each client. Your questions and answers are saved in it, so you can come back to the case any time.</p>
+        <button class="primary" id="empty-new">+ New matter</button>
+      </div>
+    </div>
+    <form id="composer" class="composer hidden">
+      <textarea id="question" rows="1" placeholder="Ask a question, or paste a judgment and ask about it…"></textarea>
+      <button class="primary" id="send" type="submit">Send</button>
+      <div class="composer-foot"><span id="char-count" class="muted tiny"></span>
+        <span class="muted tiny">AI answers can be wrong. General information, not legal advice.</span></div>
+    </form>
+  </main>
+</section>
+
+<!-- admin -->
+<section id="admin" class="admin hidden">
+  <header class="admin-head"><div class="brand-name small">Admin</div><a href="/" class="link">← Back to chat</a></header>
+  <div class="stats" id="stats"></div>
+  <div class="admin-tools"><input id="user-search" class="search" placeholder="Search users by email or name" maxlength="100"></div>
+  <div class="table-wrap"><table class="users">
+    <thead><tr><th>User</th><th>Type</th><th>Plan</th><th>Used this month</th><th>Extra tokens</th><th>Status</th><th></th></tr></thead>
+    <tbody id="user-rows"></tbody>
+  </table></div>
+</section>
+
+<!-- dialogs -->
+<dialog id="matter-dialog"><form method="dialog" id="matter-form">
+  <h3 id="matter-dialog-title">New matter</h3>
+  <label>Client name<input name="client_name" required maxlength="200" placeholder="e.g. Ramesh Kumar"></label>
+  <label>Matter / chat title<input name="title" maxlength="200" placeholder="e.g. Bail application, Sessions Court"></label>
+  <div class="dialog-actions"><button value="cancel" formnovalidate>Cancel</button><button class="primary" value="ok">Save</button></div>
+</form></dialog>
+
+<dialog id="plans-dialog"><div class="plans-wrap">
+  <h3>Plans</h3>
+  <div class="plans" id="plans"></div>
+  <p class="muted tiny" id="plans-note"></p>
+  <div class="dialog-actions"><button id="manage-sub" class="hidden">Manage subscription</button><button id="plans-close">Close</button></div>
+</div></dialog>
+
+<dialog id="user-dialog"><div class="user-detail">
+  <h3 id="ud-title"></h3>
+  <div id="ud-summary" class="muted"></div>
+  <div class="ud-grid">
+    <form id="ud-plan"><h4>Plan</h4>
+      <select name="plan"><option value="free">Free</option><option value="pro_monthly">Pro monthly</option><option value="pro_yearly">Pro yearly</option></select>
+      <label>Days (paid plans)<input name="plan_days" type="number" min="1" max="3660" placeholder="31 / 366"></label>
+      <label>Note<input name="note" maxlength="300" placeholder="e.g. paid by UPI"></label>
+      <button class="primary">Set plan</button></form>
+    <form id="ud-tokens"><h4>Add tokens</h4>
+      <label>Tokens (negative removes)<input name="amount" type="number" required placeholder="100000"></label>
+      <label>Note<input name="note" maxlength="300" placeholder="reason"></label>
+      <button class="primary">Add tokens</button></form>
+    <div><h4>Access</h4>
+      <button id="ud-role"></button>
+      <button id="ud-disable" class="danger"></button></div>
+  </div>
+  <h4>History</h4><ul id="ud-history" class="history"></ul>
+  <div class="dialog-actions"><button id="ud-close">Close</button></div>
+</div></dialog>
+<div id="toast" class="toast hidden"></div>
+</body>
+</html>

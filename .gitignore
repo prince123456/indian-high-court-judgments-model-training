@@ -12,3 +12,5 @@ runs/
 *.jsonl
 *.tar
 *.safetensors
+*.db
+.pytest_cache/
