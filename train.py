@@ -48,6 +48,7 @@ def last_complete_checkpoint(folder):
 
 
 PAUSED = 3  # exit code: stopped on purpose at the time limit, checkpoint saved
+SMALL_BATCH_MARKER = ".micro_batch_1"  # written after an out-of-memory error: use micro batch 1 from then on
 
 
 class TimeLimit(TrainerCallback):
@@ -85,7 +86,9 @@ def patch_trl_for_old_gpus(cc):
 
 def auto_batch(vram, max_len):
     """Per-device batch for a ~4B model in 4-bit with gradient checkpointing."""
-    tokens = 2048 if vram < 20 else 12288 if vram < 30 else 32768 if vram < 50 else 65536
+    # T4 (15 GB): 2 sequences of 2048 per micro batch used ~6 GB with 1; if it ever runs out of memory,
+    # train.py restarts itself with 1 (see SMALL_BATCH_MARKER)
+    tokens = 4096 if vram < 20 else 12288 if vram < 30 else 32768 if vram < 50 else 65536
     return max(1, tokens // max_len)
 
 
@@ -122,6 +125,9 @@ def main():
     if "cc" in gpu:
         patch_trl_for_old_gpus(gpu["cc"])
     bs = a.batch_size or (auto_batch(gpu["vram"], a.max_len) if gpu["vram"] else 1)
+    marker = os.path.join(a.output_dir, SMALL_BATCH_MARKER)
+    if os.path.exists(marker):
+        bs = 1
     bs = min(bs, eff)
     accum = max(1, math.ceil(eff / bs))
     use_4bit = torch.cuda.is_available() and not a.no_4bit
@@ -211,7 +217,18 @@ def main():
     resume = last_complete_checkpoint(a.output_dir)
     if resume:
         print("resuming from", resume)
-    trainer.train(resume_from_checkpoint=resume)
+    try:
+        trainer.train(resume_from_checkpoint=resume)
+    except torch.OutOfMemoryError:
+        if bs == 1:
+            raise
+        # same effective batch either way, so the run continues exactly where it was
+        os.makedirs(a.output_dir, exist_ok=True)
+        open(marker, "w").write("out of GPU memory with micro batch %d\n" % bs)
+        print(f"\nout of GPU memory with micro batch {bs}: restarting with micro batch 1 "
+              "from the last checkpoint", flush=True)
+        sys.stdout.flush(); sys.stderr.flush()
+        os.execv(sys.executable, [sys.executable] + sys.argv)
     if timer.paused:
         print(f"\n⏸ time limit reached: checkpoint saved at step {trainer.state.global_step}/{trainer.state.max_steps}."
               " Run again to continue from here.", flush=True)
