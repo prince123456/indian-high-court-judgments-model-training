@@ -42,7 +42,7 @@ async def _ready(client, max_wait):
     """Poll the model API's /health until it answers 200 or max_wait seconds pass. Returns True if ready.
 
     A cold start (GPU container starting, model loading) takes about 3 minutes, but Modal ends every web
-    request after 150 seconds, the website's own requests too. So no single request waits out a cold start:
+    request after 150 seconds (Cloudflare after 100), the website's own requests too. So no single request waits out a cold start:
     the browser calls /api/model/wake (which waits here at most WAKE_SECONDS) until the model is ready.
     """
     deadline = time.monotonic() + max_wait
@@ -60,7 +60,7 @@ async def _ready(client, max_wait):
         await asyncio.sleep(RETRY_SECONDS)
 
 
-WAKE_SECONDS = 100
+WAKE_SECONDS = 60   # under Cloudflare's 100 s limit when the site runs behind a custom domain
 
 
 async def model_ready(max_wait=WAKE_SECONDS, transport=None):

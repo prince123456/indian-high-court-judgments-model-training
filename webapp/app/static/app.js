@@ -223,9 +223,9 @@ async function send() {
   let full = "";
   const slow = setTimeout(() => { if (!full) bubble.textContent = "Starting the AI model… the first answer after a quiet period can take about 3 minutes."; }, 6000);
   try {
-    // The model sleeps when nobody uses it. Wake it first: each call waits at most ~100 s.
+    // The model sleeps when nobody uses it. Wake it first: each call waits at most ~60 s.
     let ready = false;
-    for (let i = 0; i < 6 && !ready; i++) ready = (await api("/api/model/wake", { method: "POST" })).ready;
+    for (let i = 0; i < 12 && !ready; i++) ready = (await api("/api/model/wake", { method: "POST" })).ready;
     if (!ready) throw new Error("The AI model did not start. Please try again in a few minutes.");
     const res = await api(`/api/matters/${state.current.id}/ask`, { method: "POST", body: { question: text }, raw: true });
     if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(errorText(d, res.status)); }
